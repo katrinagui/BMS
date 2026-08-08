@@ -14,6 +14,7 @@
 #include "BQ76920.h"
 #include "BQ76920_Reg.h"
 #include "Delay.h"
+#include "DMA.h"
 #include "LED.h"
 #include "MY_hanshu.h"
 #include "MyI2C.h"
@@ -47,7 +48,13 @@
 #define STACK_CHECK_PERIOD_MS       5000U
 #define AI_PERIOD_MS                1000U
 #define CONTROL_HEARTBEAT_LIMIT_MS  1500U
+#define COMM_HEARTBEAT_LIMIT_MS     3000U
 #define STACK_WARNING_WORDS         64U
+
+#define BQ_FAILURE_LIMIT            3U
+#define CELL_STALE_LIMIT_MS         1000U
+#define TEMP_STALE_LIMIT_MS         6000U
+#define CURRENT_STALE_LIMIT_MS      1000U
 
 #define COMMAND_BUFFER_SIZE         64U
 #define CONTROL_QUEUE_LENGTH        8U
@@ -69,6 +76,13 @@ typedef enum
     BMS_COMMAND_CHG_OFF,
     BMS_COMMAND_RESET_AUTO
 } BmsControlCommand;
+
+typedef enum
+{
+    BMS_MODE_AUTO = 0,
+    BMS_MODE_MANUAL,
+    BMS_MODE_FAULT_LOCKOUT
+} BmsMode;
 
 typedef struct
 {
@@ -127,13 +141,21 @@ float soc = 100.0f;
 
 static float s_soc_initial = 100.0f;
 static uint8_t s_soc_from_ocv;
-static uint8_t s_manual_mode;
+static BmsMode s_bms_mode;
 static uint8_t s_sys_ctrl2_cache;
 static uint32_t s_valid_bits;
 static uint32_t s_cc_sequence;
 static uint32_t s_cc_queue_drop_count;
 static uint32_t s_stack_warning_mask;
 static uint8_t s_scd_ocd_recovered;
+static uint8_t s_bq_consecutive_failures;
+static uint8_t s_cell_consecutive_failures;
+static uint8_t s_temp_consecutive_failures;
+static uint32_t s_bq_failure_count;
+static TickType_t s_cell_last_valid_tick;
+static TickType_t s_temp_last_valid_tick;
+static TickType_t s_current_last_valid_tick;
+static const char *s_lockout_reason;
 
 static volatile TickType_t s_control_heartbeat;
 static volatile TickType_t s_soc_heartbeat;
@@ -194,6 +216,9 @@ static void PublishCcSample(float current_a);
 static void ReadCellMeasurements(void);
 static void ReadTemperature(void);
 static void RunProtectionAndBalancing(void);
+static void ApplyMosState(void);
+static void RefreshDataValidity(TickType_t now);
+static void NoteBqCommunicationResult(uint8_t success);
 static void ProcessControlQueue(void);
 static void ProcessCommand(char *command);
 static void ProcessRxByte(uint8_t byte, char *buffer, uint8_t *index);
@@ -205,6 +230,8 @@ static float OcvToSoc(float cell_mv);
 static uint8_t AiInit(void);
 static void AiFeedAndInfer(float voltage_mv, float current_a,
                            float temperature_c);
+
+void Bms_RequestFaultLockout(const char *reason);
 
 static void HardwareInit(void)
 {
@@ -305,6 +332,8 @@ static void CreateRtosObjects(void)
     configASSERT(s_comm_task_handle != NULL);
     configASSERT(s_health_task_handle != NULL);
     configASSERT(s_ai_task_handle != NULL);
+
+    DMA_SetTxNotifyTask(s_comm_task_handle);
 }
 
 static void WatchdogInit(void)
@@ -351,7 +380,6 @@ static void BmsControlTask(void *argument)
         {
             last_measurement = now;
             ReadCellMeasurements();
-            RunProtectionAndBalancing();
         }
 
         if ((now - last_temperature) >=
@@ -360,6 +388,9 @@ static void BmsControlTask(void *argument)
             last_temperature = now;
             ReadTemperature();
         }
+
+        RefreshDataValidity(now);
+        RunProtectionAndBalancing();
 
         s_control_heartbeat = xTaskGetTickCount();
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CONTROL_POLL_PERIOD_MS));
@@ -458,7 +489,6 @@ static void SocTask(void *argument)
 
 static void CommTask(void *argument)
 {
-    TickType_t last_wake;
     TickType_t last_telemetry;
     char serial_buffer[COMMAND_BUFFER_SIZE];
     char bluetooth_buffer[COMMAND_BUFFER_SIZE];
@@ -469,8 +499,7 @@ static void CommTask(void *argument)
     memset(serial_buffer, 0, sizeof(serial_buffer));
     memset(bluetooth_buffer, 0, sizeof(bluetooth_buffer));
 
-    last_wake = xTaskGetTickCount();
-    last_telemetry = last_wake;
+    last_telemetry = xTaskGetTickCount();
 
     for (;;)
     {
@@ -498,7 +527,7 @@ static void CommTask(void *argument)
         Bluetooth_ProcessTx();
 
         s_comm_heartbeat = xTaskGetTickCount();
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(COMM_PERIOD_MS));
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(COMM_PERIOD_MS));
     }
 }
 
@@ -518,8 +547,10 @@ static void HealthTask(void *argument)
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(HEALTH_PERIOD_MS));
         now = xTaskGetTickCount();
 
-        if ((now - s_control_heartbeat) <=
-            pdMS_TO_TICKS(CONTROL_HEARTBEAT_LIMIT_MS))
+        if (((now - s_control_heartbeat) <=
+             pdMS_TO_TICKS(CONTROL_HEARTBEAT_LIMIT_MS)) &&
+            ((now - s_comm_heartbeat) <=
+             pdMS_TO_TICKS(COMM_HEARTBEAT_LIMIT_MS)))
         {
             IWDG_ReloadCounter();
         }
@@ -585,6 +616,7 @@ static void PublishCcSample(float current_a)
     taskENTER_CRITICAL();
     g_current = current_a;
     s_valid_bits |= BMS_VALID_CURRENT;
+    s_current_last_valid_tick = sample.tick;
     taskEXIT_CRITICAL();
 
     if (xQueueSend(s_cc_queue, &sample, 0U) != pdPASS)
@@ -601,8 +633,10 @@ static uint8_t PollSysStat(void)
 
     if (BQ76920_ReadReg(BQ76920_SYS_STAT, &sys_stat) == 0U)
     {
+        NoteBqCommunicationResult(0U);
         return 0U;
     }
+    NoteBqCommunicationResult(1U);
 
     if ((sys_stat & (1U << 7)) != 0U)
     {
@@ -615,6 +649,7 @@ static uint8_t PollSysStat(void)
         }
         else
         {
+            NoteBqCommunicationResult(0U);
             Serial_Printf("CC sample error: 0x%02X\r\n", register_error);
         }
 
@@ -629,22 +664,26 @@ static uint8_t PollSysStat(void)
 
         if (BQ76920_Init_NoFET_NoCC(&register_error) != 0U)
         {
-            Manual_Intervention("XREADY init failed");
+            Bms_RequestFaultLockout("XREADY init failed");
+            return 1U;
         }
         (void)BQ76920_WriteReg(BQ76920_SYS_STAT, 0xFFU);
         Delay_ms(300U);
         (void)BQ76920_ReadReg(BQ76920_SYS_STAT, &new_stat);
         if (new_stat != 0U)
         {
-            Manual_Intervention("XREADY persistent");
+            Bms_RequestFaultLockout("XREADY persistent");
+            return 1U;
         }
         if (BQ76920_Init(&register_error) != 0U)
         {
-            Manual_Intervention("XREADY reinit failed");
+            Bms_RequestFaultLockout("XREADY reinit failed");
+            return 1U;
         }
         if (Enable_FETs() != 0U)
         {
-            Manual_Intervention("XREADY FET restore failed");
+            Bms_RequestFaultLockout("XREADY FET restore failed");
+            return 1U;
         }
         return 1U;
     }
@@ -656,22 +695,26 @@ static uint8_t PollSysStat(void)
 
         if (BQ76920_Init_NoFET_NoCC(&register_error) != 0U)
         {
-            Manual_Intervention("OVRD_ALERT init failed");
+            Bms_RequestFaultLockout("OVRD_ALERT init failed");
+            return 1U;
         }
         (void)BQ76920_WriteReg(BQ76920_SYS_STAT, 0xFFU);
         Delay_ms(300U);
         (void)BQ76920_ReadReg(BQ76920_SYS_STAT, &new_stat);
         if (new_stat != 0U)
         {
-            Manual_Intervention("OVRD_ALERT persistent");
+            Bms_RequestFaultLockout("OVRD_ALERT persistent");
+            return 1U;
         }
         if (BQ76920_Init(&register_error) != 0U)
         {
-            Manual_Intervention("OVRD_ALERT reinit failed");
+            Bms_RequestFaultLockout("OVRD_ALERT reinit failed");
+            return 1U;
         }
         if (Enable_FETs() != 0U)
         {
-            Manual_Intervention("OVRD_ALERT FET restore failed");
+            Bms_RequestFaultLockout("OVRD_ALERT FET restore failed");
+            return 1U;
         }
         return 1U;
     }
@@ -704,17 +747,19 @@ static uint8_t PollSysStat(void)
             Delay_ms(500U);
             if (BQ76920_Init(&register_error) != 0U)
             {
-                Manual_Intervention("SCD/OCD reinit failed");
+                Bms_RequestFaultLockout("SCD/OCD reinit failed");
+                return 1U;
             }
             (void)BQ76920_WriteReg(BQ76920_SYS_STAT, 0xFFU);
             if (Enable_FETs() != 0U)
             {
-                Manual_Intervention("SCD/OCD FET restore failed");
+                Bms_RequestFaultLockout("SCD/OCD FET restore failed");
+                return 1U;
             }
         }
         else
         {
-            Manual_Intervention("SCD/OCD repeated");
+            Bms_RequestFaultLockout("SCD/OCD repeated");
         }
         return 1U;
     }
@@ -741,14 +786,22 @@ static void ReadCellMeasurements(void)
         g_cache_v4 = v4;
         g_cache_v5 = v5;
         s_valid_bits |= BMS_VALID_CELLS;
+        s_cell_last_valid_tick = xTaskGetTickCount();
         taskEXIT_CRITICAL();
+        s_cell_consecutive_failures = 0U;
+        NoteBqCommunicationResult(1U);
     }
     else
     {
-        taskENTER_CRITICAL();
-        s_valid_bits &= ~BMS_VALID_CELLS;
-        taskEXIT_CRITICAL();
-        Serial_Printf("Cell measurement error: 0x%02X\r\n", register_error);
+        if (s_cell_consecutive_failures < 0xFFU)
+        {
+            s_cell_consecutive_failures++;
+        }
+        NoteBqCommunicationResult(0U);
+        if (s_cell_consecutive_failures >= BQ_FAILURE_LIMIT)
+        {
+            Bms_RequestFaultLockout("cell measurement failed");
+        }
     }
 }
 
@@ -762,14 +815,22 @@ static void ReadTemperature(void)
         taskENTER_CRITICAL();
         g_cache_temp = temperature;
         s_valid_bits |= BMS_VALID_TEMPERATURE;
+        s_temp_last_valid_tick = xTaskGetTickCount();
         taskEXIT_CRITICAL();
+        s_temp_consecutive_failures = 0U;
+        NoteBqCommunicationResult(1U);
     }
     else
     {
-        taskENTER_CRITICAL();
-        s_valid_bits &= ~BMS_VALID_TEMPERATURE;
-        taskEXIT_CRITICAL();
-        Serial_Printf("Temperature error: 0x%02X\r\n", register_error);
+        if (s_temp_consecutive_failures < 0xFFU)
+        {
+            s_temp_consecutive_failures++;
+        }
+        NoteBqCommunicationResult(0U);
+        if (s_temp_consecutive_failures >= BQ_FAILURE_LIMIT)
+        {
+            Bms_RequestFaultLockout("temperature measurement failed");
+        }
     }
 }
 
@@ -800,16 +861,19 @@ static void RunProtectionAndBalancing(void)
         (void)CHG_State_Clear_Function(&CHG_Flag, &g_current);
     }
 
-    if (s_manual_mode == 0U)
-    {
-        (void)Flag_State_Function(&OV_Flag, &UV_Flag, &OT_Flag,
-                                  &UT_Flag, &g_current);
-    }
+    ApplyMosState();
 
     balance_enable = ((s_valid_bits & BMS_VALID_CELLS) != 0U) &&
                      (OV_Flag == 0U) && (UV_Flag == 0U) &&
                      (OT_Flag == 0U) && (UT_Flag == 0U);
-    (void)VD_Open_Function(balance_enable);
+    if (s_bms_mode == BMS_MODE_AUTO)
+    {
+        (void)VD_Open_Function(balance_enable);
+    }
+    else
+    {
+        (void)VD_Open_Function(0U);
+    }
 
     if (BQ76920_ReadReg(BQ76920_SYS_CTRL2, &sys_ctrl2) != 0U)
     {
@@ -817,6 +881,124 @@ static void RunProtectionAndBalancing(void)
         s_sys_ctrl2_cache = sys_ctrl2;
         taskEXIT_CRITICAL();
     }
+}
+
+static void ApplyMosState(void)
+{
+    uint8_t register_error = 0U;
+    uint8_t status = 0U;
+
+    if (s_bms_mode == BMS_MODE_FAULT_LOCKOUT)
+    {
+        (void)Disable_FETs();
+        return;
+    }
+
+    if (s_bms_mode == BMS_MODE_MANUAL)
+    {
+        return;
+    }
+
+    if ((OT_Flag != 0U) || (UT_Flag != 0U) ||
+        ((OV_Flag != 0U) && (UV_Flag != 0U)))
+    {
+        status = Disable_FETs();
+    }
+    else if (OV_Flag != 0U)
+    {
+        status = CHG_OFF(&register_error);
+        if (status == 0U)
+        {
+            status = DSG_ON(&register_error);
+        }
+    }
+    else if (UV_Flag != 0U)
+    {
+        status = DSG_OFF(&register_error);
+        if (status == 0U)
+        {
+            status = CHG_ON(&register_error);
+        }
+    }
+    else
+    {
+        status = Enable_FETs();
+    }
+
+    if (status != 0U)
+    {
+        Bms_RequestFaultLockout("MOS state update failed");
+    }
+}
+
+static void RefreshDataValidity(TickType_t now)
+{
+    uint32_t expired_bits = 0U;
+
+    taskENTER_CRITICAL();
+    if (((s_valid_bits & BMS_VALID_CELLS) != 0U) &&
+        ((now - s_cell_last_valid_tick) > pdMS_TO_TICKS(CELL_STALE_LIMIT_MS)))
+    {
+        s_valid_bits &= ~BMS_VALID_CELLS;
+        expired_bits |= BMS_VALID_CELLS;
+    }
+    if (((s_valid_bits & BMS_VALID_TEMPERATURE) != 0U) &&
+        ((now - s_temp_last_valid_tick) > pdMS_TO_TICKS(TEMP_STALE_LIMIT_MS)))
+    {
+        s_valid_bits &= ~BMS_VALID_TEMPERATURE;
+        expired_bits |= BMS_VALID_TEMPERATURE;
+    }
+    if (((s_valid_bits & BMS_VALID_CURRENT) != 0U) &&
+        ((now - s_current_last_valid_tick) >
+         pdMS_TO_TICKS(CURRENT_STALE_LIMIT_MS)))
+    {
+        s_valid_bits &= ~BMS_VALID_CURRENT;
+    }
+    taskEXIT_CRITICAL();
+
+    if ((expired_bits & BMS_VALID_CELLS) != 0U)
+    {
+        Bms_RequestFaultLockout("cell data stale");
+    }
+    if ((expired_bits & BMS_VALID_TEMPERATURE) != 0U)
+    {
+        Bms_RequestFaultLockout("temperature data stale");
+    }
+}
+
+static void NoteBqCommunicationResult(uint8_t success)
+{
+    if (success != 0U)
+    {
+        s_bq_consecutive_failures = 0U;
+        return;
+    }
+
+    if (s_bq_consecutive_failures < 0xFFU)
+    {
+        s_bq_consecutive_failures++;
+    }
+    s_bq_failure_count++;
+
+    if (s_bq_consecutive_failures >= BQ_FAILURE_LIMIT)
+    {
+        Bms_RequestFaultLockout("BQ communication failed");
+    }
+}
+
+void Bms_RequestFaultLockout(const char *reason)
+{
+    if (s_bms_mode == BMS_MODE_FAULT_LOCKOUT)
+    {
+        return;
+    }
+
+    s_bms_mode = BMS_MODE_FAULT_LOCKOUT;
+    s_lockout_reason = reason;
+    (void)Disable_FETs();
+    LED6_ON();
+    Serial_Printf("[LOCKOUT] %s\r\n", reason);
+    Bluetooth_Printf("[LOCKOUT] %s\r\n", reason);
 }
 
 static void ProcessControlQueue(void)
@@ -828,10 +1010,18 @@ static void ProcessControlQueue(void)
         uint8_t register_error = 0U;
         uint8_t command_status = 0U;
 
+        if ((s_bms_mode == BMS_MODE_FAULT_LOCKOUT) &&
+            (command != BMS_COMMAND_RESET_AUTO))
+        {
+            Serial_Printf("Manual command rejected: fault lockout\r\n");
+            Bluetooth_Printf("Manual command rejected: fault lockout\r\n");
+            continue;
+        }
+
         switch (command)
         {
             case BMS_COMMAND_DSG_ON:
-                s_manual_mode = 1U;
+                s_bms_mode = BMS_MODE_MANUAL;
                 if ((UV_Flag != 0U) || (OT_Flag != 0U) ||
                     (UT_Flag != 0U))
                 {
@@ -848,7 +1038,7 @@ static void ProcessControlQueue(void)
                 break;
 
             case BMS_COMMAND_DSG_OFF:
-                s_manual_mode = 1U;
+                s_bms_mode = BMS_MODE_MANUAL;
                 command_status = DSG_OFF(&register_error);
                 if (command_status == 0U)
                 {
@@ -858,7 +1048,7 @@ static void ProcessControlQueue(void)
                 break;
 
             case BMS_COMMAND_CHG_ON:
-                s_manual_mode = 1U;
+                s_bms_mode = BMS_MODE_MANUAL;
                 if ((OV_Flag != 0U) || (OT_Flag != 0U) ||
                     (UT_Flag != 0U))
                 {
@@ -875,7 +1065,7 @@ static void ProcessControlQueue(void)
                 break;
 
             case BMS_COMMAND_CHG_OFF:
-                s_manual_mode = 1U;
+                s_bms_mode = BMS_MODE_MANUAL;
                 command_status = CHG_OFF(&register_error);
                 if (command_status == 0U)
                 {
@@ -885,13 +1075,19 @@ static void ProcessControlQueue(void)
                 break;
 
             case BMS_COMMAND_RESET_AUTO:
+                if (s_bms_mode == BMS_MODE_FAULT_LOCKOUT)
+                {
+                    Serial_Printf("AUTO reset rejected: fault lockout\r\n");
+                    Bluetooth_Printf("AUTO reset rejected: fault lockout\r\n");
+                    break;
+                }
                 s_scd_ocd_recovered = 0U;
                 OV_Flag = 0U;
                 UV_Flag = 0U;
                 OT_Flag = 0U;
                 UT_Flag = 0U;
                 CHG_Flag = 0U;
-                s_manual_mode = 0U;
+                s_bms_mode = BMS_MODE_AUTO;
                 Serial_Printf("Flags reset, AUTO mode\r\n");
                 Bluetooth_Printf("Flags reset, AUTO mode\r\n");
                 break;
@@ -1019,7 +1215,7 @@ static void CopyStatusSnapshot(BmsStatusSnapshot *snapshot)
     snapshot->sys_ctrl2 = s_sys_ctrl2_cache;
     snapshot->balance_cell = g_balance_cell;
     snapshot->balance_time_s = g_balance_time;
-    snapshot->manual_mode = s_manual_mode;
+    snapshot->manual_mode = (uint8_t)s_bms_mode;
     snapshot->ai_valid = s_ai_valid;
     taskEXIT_CRITICAL();
 }
@@ -1044,7 +1240,18 @@ static void PrintAllStatus(void)
     const char *mode;
 
     CopyStatusSnapshot(&snapshot);
-    mode = (snapshot.manual_mode != 0U) ? "MANUAL" : "AUTO";
+    if (snapshot.manual_mode == (uint8_t)BMS_MODE_FAULT_LOCKOUT)
+    {
+        mode = "LOCKOUT";
+    }
+    else if (snapshot.manual_mode == (uint8_t)BMS_MODE_MANUAL)
+    {
+        mode = "MANUAL";
+    }
+    else
+    {
+        mode = "AUTO";
+    }
 
     Serial_Printf("V: %u, %u, %u, %u, %u mV T: %.1f C valid=0x%02lX\r\n",
                   snapshot.cell_mv[0], snapshot.cell_mv[1],
@@ -1079,6 +1286,13 @@ static void PrintAllStatus(void)
                          ((snapshot.sys_ctrl2 & 1U) != 0U) ? "ON" : "OFF",
                          ((snapshot.sys_ctrl2 & 2U) != 0U) ? "ON" : "OFF",
                          mode, snapshot.current_a);
+    }
+
+    if (s_bms_mode == BMS_MODE_FAULT_LOCKOUT)
+    {
+        Serial_Printf("LOCKOUT: %s, BQ_FAIL=%lu\r\n", s_lockout_reason,
+                      (unsigned long)s_bq_failure_count);
+        Bluetooth_Printf("LOCKOUT: %s\r\n", s_lockout_reason);
     }
 
     Serial_Printf("Ah: chg=%.4f dis=%.4f SOC=%.1f%% CC=%lu drop=%lu\r\n",

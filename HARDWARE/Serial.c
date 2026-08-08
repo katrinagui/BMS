@@ -123,7 +123,7 @@ void Serial_SendArray(uint8_t *Array, uint16_t Length)
     }
     else
     {
-        DMA_USART1_Transmit((uint8_t *)message.data, Length);
+        DMA_USART1_TransmitBlocking((uint8_t *)message.data, Length);
     }
 }
 
@@ -170,11 +170,14 @@ void Serial_ProcessTx(void)
 {
     SerialTxMessage message;
 
-    if ((s_tx_queue != NULL) &&
+    if ((s_tx_queue != NULL) && (DMA_USART1_IsTxBusy() == 0U) &&
         (xQueueReceive(s_tx_queue, &message, 0U) == pdPASS))
     {
-        DMA_USART1_Transmit((uint8_t *)message.data,
-                            (uint16_t)strlen(message.data));
+        if (DMA_USART1_Transmit((uint8_t *)message.data,
+                                (uint16_t)strlen(message.data)) == 0U)
+        {
+            s_tx_drop_count++;
+        }
     }
 }
 

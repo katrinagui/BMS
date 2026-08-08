@@ -2,7 +2,7 @@
  * @file    Bluetooth.c
  * @brief   USART2 driver for Bluetooth module (PA2/TX, PA3/RX)
  * @chip    STM32F407VET6
- * @note    9600bps (matches HC-05/HC-06/JDY-31 default baud rate).
+ * @note    115200bps, configured for the connected Bluetooth module.
  *          USART2 is on APB1 (not APB2 like USART1).
  *          TX uses non-blocking DMA (DMA1 Stream 3 Ch4 → ring buffer).
  *          Bluetooth_SendByte uses polling AFTER DMA idle, so polling
@@ -70,7 +70,7 @@ void Bluetooth_Init(void)
     GPIO_PinAFConfig(GPIOA, GPIO_PinSource3, GPIO_AF_USART2);
 
     USART_InitTypeDef USART_InitStructure;
-    USART_InitStructure.USART_BaudRate            = 9600;
+    USART_InitStructure.USART_BaudRate            = 115200;
     USART_InitStructure.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
     USART_InitStructure.USART_Mode                = USART_Mode_Tx | USART_Mode_Rx;
     USART_InitStructure.USART_Parity              = USART_Parity_No;
@@ -124,7 +124,7 @@ void Bluetooth_SendArray(uint8_t *Array, uint16_t Length)
     }
     else
     {
-        DMA_USART2_Transmit((uint8_t *)message.data, Length);
+        DMA_USART2_TransmitBlocking((uint8_t *)message.data, Length);
     }
 }
 
@@ -162,11 +162,14 @@ void Bluetooth_ProcessTx(void)
 {
     BluetoothTxMessage message;
 
-    if ((s_tx_queue != NULL) &&
+    if ((s_tx_queue != NULL) && (DMA_USART2_IsTxBusy() == 0U) &&
         (xQueueReceive(s_tx_queue, &message, 0U) == pdPASS))
     {
-        DMA_USART2_Transmit((uint8_t *)message.data,
-                            (uint16_t)strlen(message.data));
+        if (DMA_USART2_Transmit((uint8_t *)message.data,
+                                (uint16_t)strlen(message.data)) == 0U)
+        {
+            s_tx_drop_count++;
+        }
     }
 }
 

@@ -1,167 +1,250 @@
 /**
  * @file    DMA.c
- * @brief   Blocking DMA for USART1/USART2 TX (STM32F407)
- * @note    USART1_TX: DMA2 Stream 7, Channel 4
- *          USART2_TX: DMA1 Stream 6, Channel 4 (RM0090 Table 42)
- *          Per STM32F407 RM0090 DMA request mapping tables.
+ * @brief   Interrupt-driven USART1/USART2 TX DMA for STM32F407.
  *
- *          Each Transmit() call:
- *          1. Waits for USART TC (previous frame fully on the wire)
- *          2. Copies data to internal buffer
- *          3. Configures and starts DMA (Normal mode)
- *          4. Polls DMA TCIF with timeout
- *          5. Polls USART TC (last byte shifted out)
+ * USART1 uses DMA2 Stream7 Channel4. USART2 uses DMA1 Stream6 Channel4.
+ * The communication task is notified from each DMA completion/error ISR.
  */
+
 #include "DMA.h"
+
 #include <string.h>
 
-#define TX_BUF_SIZE  256
+#define TX_BUFFER_SIZE              256U
+#define DMA_IRQ_PRIORITY            6U
+#define DMA_BLOCKING_TIMEOUT        0x00FFFFFFUL
 
-/* ==================================================================
- *  USART1  (DMA2 Stream 7, Channel 4)
- * ================================================================ */
+static uint8_t s_tx1_buffer[TX_BUFFER_SIZE];
+static uint8_t s_tx2_buffer[TX_BUFFER_SIZE];
+static volatile uint8_t s_tx1_busy;
+static volatile uint8_t s_tx2_busy;
+static volatile uint32_t s_tx1_error_count;
+static volatile uint32_t s_tx2_error_count;
+static TaskHandle_t s_tx_notify_task;
 
-static uint8_t tx1_buf[TX_BUF_SIZE];
+static void ConfigureTxDma(DMA_Stream_TypeDef *stream,
+                           uint32_t channel,
+                           uint32_t peripheral_address);
+static void ConfigureDmaIrq(IRQn_Type irqn);
+static void NotifyTxTaskFromIsr(void);
+
+void DMA_SetTxNotifyTask(TaskHandle_t task)
+{
+    s_tx_notify_task = task;
+}
+
+static void ConfigureTxDma(DMA_Stream_TypeDef *stream,
+                           uint32_t channel,
+                           uint32_t peripheral_address)
+{
+    DMA_InitTypeDef configuration;
+
+    DMA_DeInit(stream);
+    memset(&configuration, 0, sizeof(configuration));
+    configuration.DMA_Channel = channel;
+    configuration.DMA_PeripheralBaseAddr = peripheral_address;
+    configuration.DMA_Memory0BaseAddr = 0U;
+    configuration.DMA_DIR = DMA_DIR_MemoryToPeripheral;
+    configuration.DMA_BufferSize = 0U;
+    configuration.DMA_PeripheralInc = DMA_PeripheralInc_Disable;
+    configuration.DMA_MemoryInc = DMA_MemoryInc_Enable;
+    configuration.DMA_PeripheralDataSize = DMA_PeripheralDataSize_Byte;
+    configuration.DMA_MemoryDataSize = DMA_MemoryDataSize_Byte;
+    configuration.DMA_Mode = DMA_Mode_Normal;
+    configuration.DMA_Priority = DMA_Priority_High;
+    configuration.DMA_FIFOMode = DMA_FIFOMode_Disable;
+    configuration.DMA_FIFOThreshold = DMA_FIFOThreshold_1QuarterFull;
+    configuration.DMA_MemoryBurst = DMA_MemoryBurst_Single;
+    configuration.DMA_PeripheralBurst = DMA_PeripheralBurst_Single;
+    DMA_Init(stream, &configuration);
+    DMA_ITConfig(stream, DMA_IT_TC | DMA_IT_TE | DMA_IT_DME | DMA_IT_FE,
+                 ENABLE);
+}
+
+static void ConfigureDmaIrq(IRQn_Type irqn)
+{
+    NVIC_InitTypeDef configuration;
+
+    configuration.NVIC_IRQChannel = irqn;
+    configuration.NVIC_IRQChannelPreemptionPriority = DMA_IRQ_PRIORITY;
+    configuration.NVIC_IRQChannelSubPriority = 0U;
+    configuration.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&configuration);
+}
 
 void DMA_USART1_TX_Init(void)
 {
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_DMA2, ENABLE);
-
-    DMA_DeInit(DMA2_Stream7);
-
-    DMA_InitTypeDef d = {0};
-    d.DMA_Channel            = DMA_Channel_4;
-    d.DMA_PeripheralBaseAddr = (uint32_t)&USART1->DR;
-    d.DMA_Memory0BaseAddr    = (uint32_t)0;
-    d.DMA_DIR                = DMA_DIR_MemoryToPeripheral;
-    d.DMA_BufferSize         = 0;
-    d.DMA_PeripheralInc      = DMA_PeripheralInc_Disable;
-    d.DMA_MemoryInc          = DMA_MemoryInc_Enable;
-    d.DMA_PeripheralDataSize = DMA_PeripheralDataSize_Byte;
-    d.DMA_MemoryDataSize     = DMA_MemoryDataSize_Byte;
-    d.DMA_Mode               = DMA_Mode_Normal;
-    d.DMA_Priority           = DMA_Priority_High;
-    d.DMA_FIFOMode           = DMA_FIFOMode_Disable;
-    d.DMA_FIFOThreshold      = DMA_FIFOThreshold_1QuarterFull;
-    d.DMA_MemoryBurst        = DMA_MemoryBurst_Single;
-    d.DMA_PeripheralBurst    = DMA_PeripheralBurst_Single;
-    DMA_Init(DMA2_Stream7, &d);
-
+    ConfigureTxDma(DMA2_Stream7, DMA_Channel_4, (uint32_t)&USART1->DR);
+    ConfigureDmaIrq(DMA2_Stream7_IRQn);
     USART_DMACmd(USART1, USART_DMAReq_Tx, ENABLE);
 }
 
-void DMA_USART1_Transmit(uint8_t *data, uint16_t len)
+uint8_t DMA_USART1_Transmit(uint8_t *data, uint16_t length)
 {
-    if (len == 0) return;
-    if (len > TX_BUF_SIZE) len = TX_BUF_SIZE;
-
-    /* 1. Wait for previous activity to fully finish */
-    while (DMA_GetCmdStatus(DMA2_Stream7) == ENABLE);
-    while (USART_GetFlagStatus(USART1, USART_FLAG_TC) == RESET);
-
-    /* 2. Copy to internal buffer so caller stack can unwind */
-    memcpy(tx1_buf, data, len);
-
-    /* 3. Disable stream, then configure transfer */
-    DMA_Cmd(DMA2_Stream7, DISABLE);
-    while (DMA_GetCmdStatus(DMA2_Stream7) == ENABLE);
-
-    DMA2_Stream7->NDTR = len;
-    DMA2_Stream7->M0AR = (uint32_t)tx1_buf;
-
-    DMA_ClearFlag(DMA2_Stream7, DMA_FLAG_TCIF7);
-
-    /* 4. Enable stream — TXE=1 immediately triggers first transfer */
-    DMA_Cmd(DMA2_Stream7, ENABLE);
-
-    /* 5. Poll TCIF7 with timeout */
-    uint32_t timeout = 0xFFFFFF;
-    while (DMA_GetFlagStatus(DMA2_Stream7, DMA_FLAG_TCIF7) == RESET) {
-        if (--timeout == 0) {
-            DMA_Cmd(DMA2_Stream7, DISABLE);
-            return;
-        }
+    if ((data == NULL) || (length == 0U) || (length > TX_BUFFER_SIZE) ||
+        (s_tx1_busy != 0U))
+    {
+        return 0U;
     }
 
-    /* 6. Wait for last byte to actually reach the wire */
-    while (USART_GetFlagStatus(USART1, USART_FLAG_TC) == RESET);
-
+    memcpy(s_tx1_buffer, data, length);
     DMA_Cmd(DMA2_Stream7, DISABLE);
+    DMA_ClearFlag(DMA2_Stream7, DMA_FLAG_FEIF7 | DMA_FLAG_DMEIF7 |
+                  DMA_FLAG_TEIF7 | DMA_FLAG_HTIF7 | DMA_FLAG_TCIF7);
+    DMA2_Stream7->NDTR = length;
+    DMA2_Stream7->M0AR = (uint32_t)s_tx1_buffer;
+    s_tx1_busy = 1U;
+    DMA_Cmd(DMA2_Stream7, ENABLE);
+    return 1U;
+}
+
+void DMA_USART1_TransmitBlocking(uint8_t *data, uint16_t length)
+{
+    uint32_t timeout = DMA_BLOCKING_TIMEOUT;
+
+    if (DMA_USART1_Transmit(data, length) == 0U)
+    {
+        return;
+    }
+
+    while ((s_tx1_busy != 0U) && (timeout-- > 0U))
+    {
+        __NOP();
+    }
+
+    if (s_tx1_busy != 0U)
+    {
+        DMA_Cmd(DMA2_Stream7, DISABLE);
+        s_tx1_busy = 0U;
+        s_tx1_error_count++;
+    }
 }
 
 uint8_t DMA_USART1_IsTxBusy(void)
 {
-    return (DMA_GetCmdStatus(DMA2_Stream7) == ENABLE) ? 1 : 0;
+    return s_tx1_busy;
 }
 
-/* ==================================================================
- *  USART2  (DMA1 Stream 6, Channel 4)
- *  RM0090 Table 42: Stream 5=USART2_RX, Stream 6=USART2_TX
- * ================================================================ */
-
-static uint8_t tx2_buf[TX_BUF_SIZE];
+uint32_t DMA_USART1_GetErrorCount(void)
+{
+    return s_tx1_error_count;
+}
 
 void DMA_USART2_TX_Init(void)
 {
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_DMA1, ENABLE);
-
-    DMA_DeInit(DMA1_Stream6);
-
-    DMA_InitTypeDef d = {0};
-    d.DMA_Channel            = DMA_Channel_4;
-    d.DMA_PeripheralBaseAddr = (uint32_t)&USART2->DR;
-    d.DMA_Memory0BaseAddr    = (uint32_t)0;
-    d.DMA_DIR                = DMA_DIR_MemoryToPeripheral;
-    d.DMA_BufferSize         = 0;
-    d.DMA_PeripheralInc      = DMA_PeripheralInc_Disable;
-    d.DMA_MemoryInc          = DMA_MemoryInc_Enable;
-    d.DMA_PeripheralDataSize = DMA_PeripheralDataSize_Byte;
-    d.DMA_MemoryDataSize     = DMA_MemoryDataSize_Byte;
-    d.DMA_Mode               = DMA_Mode_Normal;
-    d.DMA_Priority           = DMA_Priority_High;
-    d.DMA_FIFOMode           = DMA_FIFOMode_Disable;
-    d.DMA_FIFOThreshold      = DMA_FIFOThreshold_1QuarterFull;
-    d.DMA_MemoryBurst        = DMA_MemoryBurst_Single;
-    d.DMA_PeripheralBurst    = DMA_PeripheralBurst_Single;
-    DMA_Init(DMA1_Stream6, &d);
-
+    ConfigureTxDma(DMA1_Stream6, DMA_Channel_4, (uint32_t)&USART2->DR);
+    ConfigureDmaIrq(DMA1_Stream6_IRQn);
     USART_DMACmd(USART2, USART_DMAReq_Tx, ENABLE);
 }
 
-void DMA_USART2_Transmit(uint8_t *data, uint16_t len)
+uint8_t DMA_USART2_Transmit(uint8_t *data, uint16_t length)
 {
-    if (len == 0) return;
-    if (len > TX_BUF_SIZE) len = TX_BUF_SIZE;
-
-    while (DMA_GetCmdStatus(DMA1_Stream6) == ENABLE);
-    while (USART_GetFlagStatus(USART2, USART_FLAG_TC) == RESET);
-
-    memcpy(tx2_buf, data, len);
-
-    DMA_Cmd(DMA1_Stream6, DISABLE);
-    while (DMA_GetCmdStatus(DMA1_Stream6) == ENABLE);
-
-    DMA1_Stream6->NDTR = len;
-    DMA1_Stream6->M0AR = (uint32_t)tx2_buf;
-
-    DMA_ClearFlag(DMA1_Stream6, DMA_FLAG_TCIF6);
-
-    DMA_Cmd(DMA1_Stream6, ENABLE);
-
-    uint32_t timeout = 0xFFFFFF;
-    while (DMA_GetFlagStatus(DMA1_Stream6, DMA_FLAG_TCIF6) == RESET) {
-        if (--timeout == 0) {
-            DMA_Cmd(DMA1_Stream6, DISABLE);
-            return;
-        }
+    if ((data == NULL) || (length == 0U) || (length > TX_BUFFER_SIZE) ||
+        (s_tx2_busy != 0U))
+    {
+        return 0U;
     }
 
-    while (USART_GetFlagStatus(USART2, USART_FLAG_TC) == RESET);
-
+    memcpy(s_tx2_buffer, data, length);
     DMA_Cmd(DMA1_Stream6, DISABLE);
+    DMA_ClearFlag(DMA1_Stream6, DMA_FLAG_FEIF6 | DMA_FLAG_DMEIF6 |
+                  DMA_FLAG_TEIF6 | DMA_FLAG_HTIF6 | DMA_FLAG_TCIF6);
+    DMA1_Stream6->NDTR = length;
+    DMA1_Stream6->M0AR = (uint32_t)s_tx2_buffer;
+    s_tx2_busy = 1U;
+    DMA_Cmd(DMA1_Stream6, ENABLE);
+    return 1U;
+}
+
+void DMA_USART2_TransmitBlocking(uint8_t *data, uint16_t length)
+{
+    uint32_t timeout = DMA_BLOCKING_TIMEOUT;
+
+    if (DMA_USART2_Transmit(data, length) == 0U)
+    {
+        return;
+    }
+
+    while ((s_tx2_busy != 0U) && (timeout-- > 0U))
+    {
+        __NOP();
+    }
+
+    if (s_tx2_busy != 0U)
+    {
+        DMA_Cmd(DMA1_Stream6, DISABLE);
+        s_tx2_busy = 0U;
+        s_tx2_error_count++;
+    }
 }
 
 uint8_t DMA_USART2_IsTxBusy(void)
 {
-    return (DMA_GetCmdStatus(DMA1_Stream6) == ENABLE) ? 1 : 0;
+    return s_tx2_busy;
+}
+
+uint32_t DMA_USART2_GetErrorCount(void)
+{
+    return s_tx2_error_count;
+}
+
+static void NotifyTxTaskFromIsr(void)
+{
+    BaseType_t higher_priority_task_woken = pdFALSE;
+
+    if (s_tx_notify_task != NULL)
+    {
+        vTaskNotifyGiveFromISR(s_tx_notify_task, &higher_priority_task_woken);
+        portYIELD_FROM_ISR(higher_priority_task_woken);
+    }
+}
+
+void DMA2_Stream7_IRQHandler(void)
+{
+    if (DMA_GetITStatus(DMA2_Stream7, DMA_IT_TCIF7) != RESET)
+    {
+        DMA_ClearITPendingBit(DMA2_Stream7, DMA_IT_TCIF7);
+    }
+    else if ((DMA_GetITStatus(DMA2_Stream7, DMA_IT_TEIF7) != RESET) ||
+             (DMA_GetITStatus(DMA2_Stream7, DMA_IT_DMEIF7) != RESET) ||
+             (DMA_GetITStatus(DMA2_Stream7, DMA_IT_FEIF7) != RESET))
+    {
+        DMA_ClearFlag(DMA2_Stream7, DMA_FLAG_FEIF7 | DMA_FLAG_DMEIF7 |
+                      DMA_FLAG_TEIF7 | DMA_FLAG_HTIF7 | DMA_FLAG_TCIF7);
+        s_tx1_error_count++;
+    }
+    else
+    {
+        return;
+    }
+
+    DMA_Cmd(DMA2_Stream7, DISABLE);
+    s_tx1_busy = 0U;
+    NotifyTxTaskFromIsr();
+}
+
+void DMA1_Stream6_IRQHandler(void)
+{
+    if (DMA_GetITStatus(DMA1_Stream6, DMA_IT_TCIF6) != RESET)
+    {
+        DMA_ClearITPendingBit(DMA1_Stream6, DMA_IT_TCIF6);
+    }
+    else if ((DMA_GetITStatus(DMA1_Stream6, DMA_IT_TEIF6) != RESET) ||
+             (DMA_GetITStatus(DMA1_Stream6, DMA_IT_DMEIF6) != RESET) ||
+             (DMA_GetITStatus(DMA1_Stream6, DMA_IT_FEIF6) != RESET))
+    {
+        DMA_ClearFlag(DMA1_Stream6, DMA_FLAG_FEIF6 | DMA_FLAG_DMEIF6 |
+                      DMA_FLAG_TEIF6 | DMA_FLAG_HTIF6 | DMA_FLAG_TCIF6);
+        s_tx2_error_count++;
+    }
+    else
+    {
+        return;
+    }
+
+    DMA_Cmd(DMA1_Stream6, DISABLE);
+    s_tx2_busy = 0U;
+    NotifyTxTaskFromIsr();
 }

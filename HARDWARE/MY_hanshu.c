@@ -13,6 +13,8 @@
 #include "math.h" 
 #include "LED.h"
 
+extern void Bms_RequestFaultLockout(const char *reason);
+
 // 保护阈值和故障计数定义在 main.c 中，此处通过 extern 引用
 
 /* Global sensor cache (updated once per main loop in main.c) */
@@ -51,7 +53,7 @@ void Manual_Intervention(const char* reason) {
     Disable_FETs();
     LED6_ON();          // 点亮LED6指示人工干预
     Serial_Printf("FATAL: %s, need manual reset!\r\n", reason);
-    while (1);          // 等待人工复位
+    Bms_RequestFaultLockout(reason);
 }
 
 
