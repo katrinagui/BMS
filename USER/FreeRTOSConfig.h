@@ -31,7 +31,7 @@
 #define configUSE_MALLOC_FAILED_HOOK               0
 #define configCHECK_FOR_STACK_OVERFLOW             2
 
-#define configUSE_TRACE_FACILITY                   1
+#define configUSE_TRACE_FACILITY                   0
 #define configUSE_STATS_FORMATTING_FUNCTIONS       0
 #define configGENERATE_RUN_TIME_STATS              0
 
@@ -40,7 +40,7 @@
 #define configUSE_RECURSIVE_MUTEXES                0
 #define configUSE_COUNTING_SEMAPHORES              0
 #define configUSE_QUEUE_SETS                       0
-#define configQUEUE_REGISTRY_SIZE                  4
+#define configQUEUE_REGISTRY_SIZE                  2
 
 #define INCLUDE_vTaskPrioritySet                   0
 #define INCLUDE_uxTaskPriorityGet                  0

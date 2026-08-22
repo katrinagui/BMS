@@ -1,20 +1,18 @@
-#ifndef __DELAY_H
-#define __DELAY_H 			   
-#include "sys.h"	          // sys.h 中已包含 stm32f4xx.h 等必要头文件
+/**
+ * @file    delay.h
+ * @brief   FreeRTOS-aware delay interface using the Cortex-M4 DWT counter.
+ */
+#ifndef BMS_DELAY_H
+#define BMS_DELAY_H
 
-//////////////////////////////////////////////////////////////////////////////////  
-// STM32F407开发板
-// 使用SysTick的普通计数模式对延迟进行管理(支持ucosii)
-// 包括 delay_us, delay_ms
-////////////////////////////////////////////////////////////////////////////////// 	 
+#include <stdint.h>
 
-void delay_init(u8 SYSCLK);
-void delay_ms(u16 nms);
-void delay_us(u32 nus);
+void delay_init(uint8_t system_clock_mhz);
+void delay_ms(uint16_t milliseconds);
+void delay_us(uint32_t microseconds);
 
-// 为兼容软件I2C等模块中调用的 Delay_us / Delay_ms（大写D），增加宏映射
+/* Compatibility aliases used by the software-I2C and AFE drivers. */
 #define Delay_us delay_us
 #define Delay_ms delay_ms
 
-#endif
-
+#endif /* BMS_DELAY_H */

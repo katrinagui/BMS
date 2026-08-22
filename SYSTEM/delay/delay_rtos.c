@@ -16,7 +16,7 @@
 
 static uint32_t s_cycles_per_us;
 
-void delay_init(u8 sysclk_mhz)
+void delay_init(uint8_t sysclk_mhz)
 {
     s_cycles_per_us = (uint32_t)sysclk_mhz;
 
@@ -25,7 +25,7 @@ void delay_init(u8 sysclk_mhz)
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 }
 
-void delay_us(u32 microseconds)
+void delay_us(uint32_t microseconds)
 {
     uint32_t start;
     uint32_t cycles;
@@ -44,7 +44,7 @@ void delay_us(u32 microseconds)
     }
 }
 
-void delay_ms(u16 milliseconds)
+void delay_ms(uint16_t milliseconds)
 {
     if (milliseconds == 0U)
     {

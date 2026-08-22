@@ -1,165 +1,195 @@
 /**
  * @file    MyI2C.c
- * @brief   Software I2C driver (PB6/SCL, PB7/SDA)
- * @chip    STM32F407VET6
- * @note    ~50kHz, open-drain with pull-up, includes bus deadlock recovery
+ * @brief   Software I2C driver on PB6 (SCL) and PB7 (SDA).
+ *
+ * The pins are open-drain and must have external pull-up resistors. The BMS
+ * control task is the only runtime owner of this bus, so no mutex is needed.
+ * A bounded SCL-release check prevents a stuck-low clock from being mistaken
+ * for a valid transaction.
  */
-//#include "stm32f10x.h"                  // Device header
-#include "stm32f4xx.h"                  // Device header
+
+#include "MyI2C.h"
+
 #include "Delay.h"
+#include "stm32f4xx.h"
 
+#define MY_I2C_GPIO                  GPIOB
+#define MY_I2C_SCL_PIN               GPIO_Pin_6
+#define MY_I2C_SDA_PIN               GPIO_Pin_7
+#define MY_I2C_HALF_PERIOD_US         10U
+#define MY_I2C_CLOCK_TIMEOUT_US       100U
+#define MY_I2C_RECOVERY_CLOCKS        9U
 
-void MyI2C_Start(void);
-void MyI2C_Stop(void);
+static uint8_t s_clock_release_failed;
 
-/*引脚配置层*/
+static void WriteScl(uint8_t high);
+static void WriteSda(uint8_t high);
+static uint8_t ReadScl(void);
+static uint8_t ReadSda(void);
 
-/**
-  * 函    数：I2C写SCL引脚电平
-  * 参    数：BitValue 协议层传入的当前需要写入SCL的电平，范围0~1
-  * 返 回 值：无
-  * 注意事项：此函数需要用户实现内容，当BitValue为0时，需要置SCL为低电平，当BitValue为1时，需要置SCL为高电平
-  */
-void MyI2C_W_SCL(uint8_t BitValue)
+static void WriteScl(uint8_t high)
 {
-    GPIO_WriteBit(GPIOB, GPIO_Pin_6, (BitAction)BitValue);
-    Delay_us(10);                       // 注意：此处使用 Delay_us，需保证该函数存在
+    uint32_t timeout;
+
+    if (high != 0U)
+    {
+        MY_I2C_GPIO->BSRRL = MY_I2C_SCL_PIN;
+        timeout = MY_I2C_CLOCK_TIMEOUT_US;
+        while ((ReadScl() == 0U) && (timeout > 0U))
+        {
+            delay_us(1U);
+            timeout--;
+        }
+        if (timeout == 0U)
+        {
+            s_clock_release_failed = 1U;
+        }
+    }
+    else
+    {
+        MY_I2C_GPIO->BSRRH = MY_I2C_SCL_PIN;
+    }
+    delay_us(MY_I2C_HALF_PERIOD_US);
 }
 
-void MyI2C_W_SDA(uint8_t BitValue)
+static void WriteSda(uint8_t high)
 {
-    GPIO_WriteBit(GPIOB, GPIO_Pin_7, (BitAction)BitValue);
-    Delay_us(10);
+    if (high != 0U)
+    {
+        MY_I2C_GPIO->BSRRL = MY_I2C_SDA_PIN;
+    }
+    else
+    {
+        MY_I2C_GPIO->BSRRH = MY_I2C_SDA_PIN;
+    }
+    delay_us(MY_I2C_HALF_PERIOD_US);
 }
 
-uint8_t MyI2C_R_SDA(void)
+static uint8_t ReadScl(void)
 {
-    uint8_t BitValue;
-    BitValue = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_7);
-    Delay_us(10);
-    return BitValue;
+    return (MY_I2C_GPIO->IDR & MY_I2C_SCL_PIN) != 0U ? 1U : 0U;
+}
+
+static uint8_t ReadSda(void)
+{
+    return (MY_I2C_GPIO->IDR & MY_I2C_SDA_PIN) != 0U ? 1U : 0U;
 }
 
 void MyI2C_Init(void)
 {
-    // ----- 时钟使能（F4：GPIOB 时钟在 AHB1）-----
+    GPIO_InitTypeDef gpio;
+
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOB, ENABLE);
 
-    // ----- GPIO 初始化（F4 开漏输出）-----
-    GPIO_InitTypeDef GPIO_InitStructure;
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_OUT;       // 输出模式
-    GPIO_InitStructure.GPIO_OType = GPIO_OType_OD;      // 开漏输出
-    GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_UP;        // 上拉（配合外部上拉）
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_6 | GPIO_Pin_7;
-    GPIO_Init(GPIOB, &GPIO_InitStructure);
+    gpio.GPIO_Pin = MY_I2C_SCL_PIN | MY_I2C_SDA_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_OUT;
+    gpio.GPIO_OType = GPIO_OType_OD;
+    gpio.GPIO_PuPd = GPIO_PuPd_UP;
+    gpio.GPIO_Speed = GPIO_Speed_2MHz;
+    GPIO_Init(MY_I2C_GPIO, &gpio);
 
-    // 设置默认高电平（释放总线）
-    GPIO_SetBits(GPIOB, GPIO_Pin_6 | GPIO_Pin_7);
-}
-/**
-  * @brief  I2C bus deadlock recovery: send 9 SCL pulses to free SDA
-  * @note   Call when slave holds SDA low (ACK failure after 3 retries)
-  */
-void MyI2C_BusReset(void)
-{
-    uint8_t i;
-    MyI2C_W_SDA(1);             /* Release SDA */
-    for (i = 0; i < 9; i++) {
-        MyI2C_W_SCL(1);
-        MyI2C_W_SCL(0);
+    WriteSda(1U);
+    WriteScl(1U);
+
+    if ((ReadScl() == 0U) || (ReadSda() == 0U))
+    {
+        (void)MyI2C_BusReset();
     }
-    MyI2C_Start();              /* Generate START */
-    MyI2C_Stop();               /* Then STOP to reset bus state */
 }
 
-/*协议层*/
+uint8_t MyI2C_BusReset(void)
+{
+    uint8_t clock;
 
-/**
-  * 函    数：I2C起始
-  * 参    数：无
-  * 返 回 值：无
-  */
+    s_clock_release_failed = 0U;
+    WriteSda(1U);
+    for (clock = 0U; clock < MY_I2C_RECOVERY_CLOCKS; clock++)
+    {
+        WriteScl(0U);
+        WriteScl(1U);
+    }
+
+    /* Generate a STOP condition to return the slave state machine to idle. */
+    WriteSda(0U);
+    WriteScl(1U);
+    WriteSda(1U);
+
+    if ((s_clock_release_failed != 0U) ||
+        (ReadScl() == 0U) || (ReadSda() == 0U))
+    {
+        return 0U;
+    }
+    return 1U;
+}
+
 void MyI2C_Start(void)
 {
-	MyI2C_W_SDA(1);							//释放SDA，确保SDA为高电平
-	MyI2C_W_SCL(1);							//释放SCL，确保SCL为高电平
-	MyI2C_W_SDA(0);							//在SCL高电平期间，拉低SDA，产生起始信号
-	MyI2C_W_SCL(0);							//起始后把SCL也拉低，即为了占用总线，也为了方便总线时序的拼接
+    s_clock_release_failed = 0U;
+    WriteSda(1U);
+    WriteScl(1U);
+    WriteSda(0U);
+    WriteScl(0U);
 }
 
-/**
-  * 函    数：I2C终止
-  * 参    数：无
-  * 返 回 值：无
-  */
 void MyI2C_Stop(void)
 {
-	MyI2C_W_SDA(0);							//拉低SDA，确保SDA为低电平
-	MyI2C_W_SCL(1);							//释放SCL，使SCL呈现高电平
-	MyI2C_W_SDA(1);							//在SCL高电平期间，释放SDA，产生终止信号
+    WriteSda(0U);
+    WriteScl(1U);
+    WriteSda(1U);
 }
 
-/**
-  * 函    数：I2C发送一个字节
-  * 参    数：Byte 要发送的一个字节数据，范围：0x00~0xFF
-  * 返 回 值：无
-  */
-void MyI2C_SendByte(uint8_t Byte)
+void MyI2C_SendByte(uint8_t byte)
 {
-	uint8_t i;
-	for (i = 0; i < 8; i ++)				//循环8次，主机依次发送数据的每一位
-	{
-		/*两个!可以对数据进行两次逻辑取反，作用是把非0值统一转换为1，即：!!(0) = 0，!!(非0) = 1*/
-		MyI2C_W_SDA(!!(Byte & (0x80 >> i)));//使用掩码的方式取出Byte的指定一位数据并写入到SDA线
-		MyI2C_W_SCL(1);						//释放SCL，从机在SCL高电平期间读取SDA
-		MyI2C_W_SCL(0);						//拉低SCL，主机开始发送下一位数据
-	}
+    uint8_t bit;
+
+    for (bit = 0U; bit < 8U; bit++)
+    {
+        WriteSda((byte & (uint8_t)(0x80U >> bit)) != 0U ? 1U : 0U);
+        WriteScl(1U);
+        WriteScl(0U);
+    }
 }
 
-/**
-  * 函    数：I2C接收一个字节
-  * 参    数：无
-  * 返 回 值：接收到的一个字节数据，范围：0x00~0xFF
-  */
 uint8_t MyI2C_ReceiveByte(void)
 {
-	uint8_t i, Byte = 0x00;					//定义接收的数据，并赋初值0x00，此处必须赋初值0x00，后面会用到
-	MyI2C_W_SDA(1);							//接收前，主机先确保释放SDA，避免干扰从机的数据发送
-	for (i = 0; i < 8; i ++)				//循环8次，主机依次接收数据的每一位
-	{
-		MyI2C_W_SCL(1);						//释放SCL，主机机在SCL高电平期间读取SDA
-		if (MyI2C_R_SDA()){Byte |= (0x80 >> i);}	//读取SDA数据，并存储到Byte变量
-													//当SDA为1时，置变量指定位为1，当SDA为0时，不做处理，指定位为默认的初值0
-		MyI2C_W_SCL(0);						//拉低SCL，从机在SCL低电平期间写入SDA
-	}
-	return Byte;							//返回接收到的一个字节数据
+    uint8_t bit;
+    uint8_t byte = 0U;
+
+    WriteSda(1U);
+    for (bit = 0U; bit < 8U; bit++)
+    {
+        WriteScl(1U);
+        if (ReadSda() != 0U)
+        {
+            byte |= (uint8_t)(0x80U >> bit);
+        }
+        delay_us(MY_I2C_HALF_PERIOD_US);
+        WriteScl(0U);
+    }
+    return byte;
 }
 
-/**
-  * 函    数：I2C发送应答位
-  * 参    数：Byte 要发送的应答位，范围：0~1，0表示应答，1表示非应答
-  * 返 回 值：无
-  */
-void MyI2C_SendAck(uint8_t AckBit)
+void MyI2C_SendAck(uint8_t nack)
 {
-	MyI2C_W_SDA(AckBit);					//主机把应答位数据放到SDA线
-	MyI2C_W_SCL(1);							//释放SCL，从机在SCL高电平期间，读取应答位
-	MyI2C_W_SCL(0);							//拉低SCL，开始下一个时序模块
+    WriteSda(nack != 0U ? 1U : 0U);
+    WriteScl(1U);
+    WriteScl(0U);
 }
 
-/**
-  * 函    数：I2C接收应答位
-  * 参    数：无
-  * 返 回 值：接收到的应答位，范围：0~1，0表示应答，1表示非应答
-  */
 uint8_t MyI2C_ReceiveAck(void)
 {
-	uint8_t AckBit;							//定义应答位变量
-	MyI2C_W_SDA(1);							//接收前，主机先确保释放SDA，避免干扰从机的数据发送
-	MyI2C_W_SCL(1);							//释放SCL，主机机在SCL高电平期间读取SDA
-	AckBit = MyI2C_R_SDA();					//将应答位存储到变量里
-	MyI2C_W_SCL(0);							//拉低SCL，开始下一个时序模块
-	return AckBit;							//返回定义应答位变量
-}
+    uint8_t nack;
 
+    WriteSda(1U);
+    WriteScl(1U);
+    nack = ReadSda();
+    delay_us(MY_I2C_HALF_PERIOD_US);
+    WriteScl(0U);
+
+    /* A clock that never reached high invalidates the ACK sample. */
+    if (s_clock_release_failed != 0U)
+    {
+        return 1U;
+    }
+    return nack;
+}
